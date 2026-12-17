@@ -3,6 +3,7 @@ package cfsolver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,11 +25,12 @@ type LinkSocksManager struct {
 	upstreamProxy string
 
 	mu             sync.Mutex
-	client         *linksocks.LinkSocksClient
+	client         linkSocksProvider
 	cancelFunc     context.CancelFunc
 	config         *LinkSocksConfig
 	connectorToken string
 	connected      bool
+	renewCancel    context.CancelFunc
 }
 
 // LinkSocksConfig represents the configuration from the API
@@ -36,6 +38,11 @@ type LinkSocksConfig struct {
 	URL            string `json:"url"`
 	Token          string `json:"token"`
 	ConnectorToken string `json:"connector_token"`
+	// TTL is the tunnel token's remaining validity in seconds; the service
+	// closes the tunnel once it lapses. Zero means no expiry was reported.
+	TTL int `json:"ttl"`
+	// UpdatedAt records when the current TTL window started locally.
+	UpdatedAt time.Time `json:"-"`
 }
 
 // GetWsURL converts HTTP(S) URL to WS(S) URL
@@ -51,6 +58,43 @@ func (c *LinkSocksConfig) GetWsURL() string {
 	return c.URL
 }
 
+// linkSocksProvider is the LinkSocks client surface the manager drives. Tests
+// replace it through newLinkSocksProvider with a deterministic double.
+type linkSocksProvider interface {
+	Connect(ctx context.Context) error
+	Close()
+	Connected() <-chan struct{}
+}
+
+// libraryProvider adapts the linksocks client to linkSocksProvider.
+type libraryProvider struct {
+	client *linksocks.LinkSocksClient
+}
+
+// Connect starts the underlying client.
+func (p *libraryProvider) Connect(ctx context.Context) error { return p.client.Connect(ctx) }
+
+// Close stops the underlying client.
+func (p *libraryProvider) Close() { p.client.Close() }
+
+// Connected reports when the tunnel is established.
+func (p *libraryProvider) Connected() <-chan struct{} { return p.client.Connected }
+
+// newLinkSocksProvider builds a provider client for a token; replaced in tests.
+var newLinkSocksProvider = func(token string, opt *linksocks.ClientOption) linkSocksProvider {
+	return &libraryProvider{client: linksocks.NewLinkSocksClient(token, opt)}
+}
+
+// LinkSocks lifecycle tuning: how long a connect may take, the retry bounds
+// after a failed renewal, and the fraction of the token TTL after which the
+// tunnel is renewed.
+const (
+	linkSocksConnectTimeout = 10 * time.Second
+	linkSocksRenewRetryMin  = 1 * time.Second
+	linkSocksRenewRetryMax  = 30 * time.Second
+	linkSocksRenewPercent   = 90
+)
+
 // NewLinkSocksManager creates a new LinkSocks manager
 func NewLinkSocksManager(apiBase, apiKey string, apiClient *http.Client, upstreamProxy string) *LinkSocksManager {
 	return &LinkSocksManager{
@@ -61,17 +105,51 @@ func NewLinkSocksManager(apiBase, apiKey string, apiClient *http.Client, upstrea
 	}
 }
 
-// getConfig fetches LinkSocks configuration from the API (internal, no lock)
-func (m *LinkSocksManager) getConfig() (*LinkSocksConfig, error) {
-	if m.config != nil {
-		return m.config, nil
+// fetchConfig requests a fresh LinkSocks configuration from the API
+func (m *LinkSocksManager) fetchConfig() (*LinkSocksConfig, error) {
+	body, err := m.postLinkSocks("/getLinkSocks", nil)
+	if err != nil {
+		return nil, err
+	}
+	return parseLinkSocksConfig(body)
+}
+
+// parseLinkSocksConfig decodes and validates a LinkSocks API configuration.
+func parseLinkSocksConfig(body []byte) (*LinkSocksConfig, error) {
+	var config LinkSocksConfig
+	if err := json.Unmarshal(body, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse linksocks config: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", m.apiBase+"/getLinkSocks", nil)
+	if config.URL == "" || config.Token == "" {
+		return nil, fmt.Errorf("invalid linksocks config: missing url or token")
+	}
+
+	config.UpdatedAt = time.Now()
+	return &config, nil
+}
+
+// postLinkSocks sends a credentialed POST to the LinkSocks API and returns the
+// response body. Non-2xx responses are reported with their status code so the
+// caller can distinguish an expired credential from a transient failure.
+func (m *LinkSocksManager) postLinkSocks(path string, payload interface{}) ([]byte, error) {
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode linksocks request: %w", err)
+		}
+		body = strings.NewReader(string(encoded))
+	}
+
+	req, err := http.NewRequest("POST", m.apiBase+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if m.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+m.apiKey)
 	}
@@ -82,26 +160,45 @@ func (m *LinkSocksManager) getConfig() (*LinkSocksConfig, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("failed to get linksocks config: HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
-	var config LinkSocksConfig
-	if err := json.Unmarshal(body, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse linksocks config: %w", err)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &linkSocksHTTPError{statusCode: resp.StatusCode, body: string(data)}
+	}
+	return data, nil
+}
+
+// linkSocksHTTPError is a non-2xx response from the LinkSocks API.
+type linkSocksHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *linkSocksHTTPError) Error() string {
+	return fmt.Sprintf("failed to get linksocks config: HTTP %d: %s", e.statusCode, e.body)
+}
+
+// isExpiredCredential reports whether err means the credential being renewed
+// is no longer valid on the service.
+func (e *linkSocksHTTPError) isExpiredCredential() bool {
+	return e.statusCode == http.StatusGone
+}
+
+// getConfig fetches LinkSocks configuration once and caches it (internal, no lock)
+func (m *LinkSocksManager) getConfig() (*LinkSocksConfig, error) {
+	if m.config != nil {
+		return m.config, nil
 	}
 
-	if config.URL == "" || config.Token == "" {
-		return nil, fmt.Errorf("invalid linksocks config: missing url or token")
+	config, err := m.fetchConfig()
+	if err != nil {
+		return nil, err
 	}
 
-	m.config = &config
+	m.config = config
 	return m.config, nil
 }
 
@@ -127,6 +224,89 @@ func (m *LinkSocksManager) Connect() error {
 		return err
 	}
 
+	started, err := m.connectClient(context.Background(), config)
+	if err != nil {
+		return err
+	}
+
+	m.applyStartedLocked(config, started)
+	m.startRenewalLocked()
+	log.Println("LinkSocks provider connected")
+	return nil
+}
+
+// startedClient is one connected client generation plus the cancel that stops it.
+type startedClient struct {
+	client linkSocksProvider
+	cancel context.CancelFunc
+}
+
+// connectClient builds a client for config and waits until it is connected.
+// parent bounds the wait (renewal and Close pass their context so an
+// in-progress connect can be cancelled).
+func (m *LinkSocksManager) connectClient(parent context.Context, config *LinkSocksConfig) (*startedClient, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	client := newLinkSocksProvider(config.Token, m.clientOption(config))
+
+	// A context per client generation lets a renewal stop exactly one client.
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		// Stopping a generation cancels its context; only real failures are logged.
+		if err := client.Connect(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("LinkSocks client error: %v", err)
+		}
+	}()
+
+	// Wait for connection with timeout
+	timer := time.NewTimer(linkSocksConnectTimeout)
+	defer timer.Stop()
+	select {
+	case <-client.Connected():
+		return &startedClient{client: client, cancel: cancel}, nil
+	case <-parent.Done():
+		cancel()
+		client.Close()
+		return nil, parent.Err()
+	case <-timer.C:
+		cancel()
+		client.Close()
+		return nil, fmt.Errorf("timeout waiting for LinkSocks connection")
+	}
+}
+
+// applyStartedLocked swaps in a connected client generation (internal, caller
+// holds m.mu).
+func (m *LinkSocksManager) applyStartedLocked(config *LinkSocksConfig, started *startedClient) {
+	m.client = started.client
+	m.cancelFunc = started.cancel
+	m.config = config
+
+	// Use connector token from config
+	m.connectorToken = config.ConnectorToken
+	if m.connectorToken == "" {
+		m.connectorToken = fmt.Sprintf("connector-%d", time.Now().UnixNano())
+	}
+
+	m.connected = true
+}
+
+// stopClient stops the context and client of one generation.
+func stopClient(started *startedClient) {
+	if started == nil {
+		return
+	}
+	if started.cancel != nil {
+		started.cancel()
+	}
+	if started.client != nil {
+		started.client.Close()
+	}
+}
+
+// clientOption builds the LinkSocks client options for a configuration
+func (m *LinkSocksManager) clientOption(config *LinkSocksConfig) *linksocks.ClientOption {
 	// Create a quiet logger for linksocks
 	logger := zerolog.New(os.Stderr).Level(zerolog.WarnLevel)
 
@@ -155,39 +335,176 @@ func (m *LinkSocksManager) Connect() error {
 		}
 	}
 
-	// Create LinkSocks client
-	m.client = linksocks.NewLinkSocksClient(config.Token, opt)
+	return opt
+}
 
-	// Create context for the client
+// startRenewalLocked launches the tunnel renewal loop when the API reported a
+// token TTL (internal, caller holds m.mu).
+func (m *LinkSocksManager) startRenewalLocked() {
+	if m.renewCancel != nil || m.ttlLocked() <= 0 {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
-	m.cancelFunc = cancel
+	m.renewCancel = cancel
+	go m.renewLoop(ctx)
+}
 
-	// Start client in background
-	go func() {
-		if err := m.client.Connect(ctx); err != nil {
-			log.Printf("LinkSocks client error: %v", err)
+// ttlLocked returns the current tunnel token TTL (internal, caller holds m.mu).
+func (m *LinkSocksManager) ttlLocked() time.Duration {
+	if m.config == nil || m.config.TTL <= 0 {
+		return 0
+	}
+	return time.Duration(m.config.TTL) * time.Second
+}
+
+// renewLoop extends the tunnel before its token TTL lapses. The client's own
+// reconnect loop only retries the token it was built with, so an expired token
+// cannot recover without refreshing it on the service.
+func (m *LinkSocksManager) renewLoop(ctx context.Context) {
+	for {
+		m.mu.Lock()
+		ttl, wait := m.nextRenewDelayLocked()
+		m.mu.Unlock()
+		if ttl <= 0 {
+			return
 		}
-	}()
 
-	// Wait for connection with timeout
-	select {
-	case <-m.client.Connected:
-		log.Println("LinkSocks provider connected")
-	case <-time.After(10 * time.Second):
-		cancel()
-		m.client.Close()
-		m.client = nil
-		return fmt.Errorf("timeout waiting for LinkSocks connection")
+		// Renew once 90% of the TTL has passed.
+		if !sleepWithContext(ctx, wait) {
+			return
+		}
+
+		for {
+			err := m.renew(ctx)
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+
+			retry := ttl / 10
+			if retry < linkSocksRenewRetryMin {
+				retry = linkSocksRenewRetryMin
+			}
+			if retry > linkSocksRenewRetryMax {
+				retry = linkSocksRenewRetryMax
+			}
+			log.Printf("LinkSocks tunnel renewal failed: %v; retrying in %s", err, retry)
+			if !sleepWithContext(ctx, retry) {
+				return
+			}
+		}
+	}
+}
+
+// nextRenewDelayLocked returns the TTL and how long until the next renewal is
+// due (90% of the current TTL window, measured from when it started).
+func (m *LinkSocksManager) nextRenewDelayLocked() (time.Duration, time.Duration) {
+	ttl := m.ttlLocked()
+	if ttl <= 0 {
+		return 0, 0
 	}
 
-	// Use connector token from config
-	m.connectorToken = config.ConnectorToken
-	if m.connectorToken == "" {
-		m.connectorToken = fmt.Sprintf("connector-%d", time.Now().UnixNano())
+	wait := ttl * linkSocksRenewPercent / 100
+	if m.config != nil && !m.config.UpdatedAt.IsZero() {
+		if remaining := wait - time.Since(m.config.UpdatedAt); remaining > 0 {
+			wait = remaining
+		} else {
+			wait = 0
+		}
+	}
+	return ttl, wait
+}
+
+// renew extends the TTL of the tunnel in place. The tunnel URL and tokens stay
+// the same, so the running client and its connections are left untouched.
+// When the service no longer recognises the credential (410) it falls back to
+// a fresh /getLinkSocks tunnel and swaps in a new client.
+func (m *LinkSocksManager) renew(ctx context.Context) error {
+	m.mu.Lock()
+	if m.client == nil || m.config == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	current := *m.config
+	m.mu.Unlock()
+
+	fresh, err := m.renewConfig(current)
+	if err == nil {
+		m.mu.Lock()
+		if m.config != nil && m.client != nil {
+			m.config.TTL = fresh.TTL
+			if fresh.TTL > 0 {
+				m.config.UpdatedAt = time.Now()
+			}
+		}
+		m.mu.Unlock()
+		log.Printf("LinkSocks tunnel renewed in place (ttl=%ds)", fresh.TTL)
+		return nil
 	}
 
-	m.connected = true
+	var apiErr *linkSocksHTTPError
+	if !errors.As(err, &apiErr) || !apiErr.isExpiredCredential() {
+		return err
+	}
+	log.Printf("LinkSocks credential no longer renewable (%v); requesting a new tunnel", err)
+	fresh, err = m.fetchConfig()
+	if err != nil {
+		return err
+	}
+
+	started, err := m.connectClient(ctx, fresh)
+	if err != nil {
+		return err
+	}
+
+	// Swap only if the manager was not closed while the new client connected.
+	m.mu.Lock()
+	if m.client == nil || m.renewCancel == nil {
+		m.mu.Unlock()
+		stopClient(started)
+		return nil
+	}
+	previous := &startedClient{client: m.client, cancel: m.cancelFunc}
+	m.applyStartedLocked(fresh, started)
+	m.mu.Unlock()
+
+	stopClient(previous)
+	log.Printf("LinkSocks tunnel rebuilt with a fresh token (ttl=%ds)", fresh.TTL)
 	return nil
+}
+
+// renewConfig calls the dedicated renewal endpoint with the credential in use.
+func (m *LinkSocksManager) renewConfig(current LinkSocksConfig) (*LinkSocksConfig, error) {
+	payload := map[string]string{
+		"url":   current.URL,
+		"token": current.Token,
+	}
+	if current.ConnectorToken != "" {
+		payload["connector_token"] = current.ConnectorToken
+	}
+
+	body, err := m.postLinkSocks("/renewLinkSocks", payload)
+	if err != nil {
+		return nil, err
+	}
+	return parseLinkSocksConfig(body)
+}
+
+// sleepWithContext waits for d or until ctx is done; it reports whether the
+// full duration passed.
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // GetConnectorToken returns the connector token for API requests
@@ -207,22 +524,23 @@ func (m *LinkSocksManager) GetWsURL() string {
 	return ""
 }
 
-// Close terminates the LinkSocks client
+// Close terminates the LinkSocks client and its renewal loop
 func (m *LinkSocksManager) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.cancelFunc != nil {
-		m.cancelFunc()
-		m.cancelFunc = nil
+	if m.renewCancel != nil {
+		m.renewCancel()
+		m.renewCancel = nil
 	}
 
-	if m.client != nil {
-		m.client.Close()
-		m.client = nil
-	}
-
+	previous := &startedClient{client: m.client, cancel: m.cancelFunc}
+	m.client = nil
+	m.cancelFunc = nil
+	// Drop the cached config so a later connect cannot reuse an expired token.
+	m.config = nil
 	m.connected = false
+	m.mu.Unlock()
+
+	stopClient(previous)
 	return nil
 }
 
